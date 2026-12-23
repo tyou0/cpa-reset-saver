@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -26,7 +28,7 @@ import (
 func TestInsideCLIProxyAPI(t *testing.T) {
 	cpa := newCPA(t)
 	build := exec.Command("go", "build", "-buildvcs=false", "-buildmode=c-shared", "-o", cpa.library(),
-		"-ldflags", "-X main.version=9.9.9 -X main.codexBase=http://codex.test -X main.claudeBase=http://claude.test", ".")
+		"-ldflags", "-X main.version=9.9.9 -X main.scheme=http://", ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
@@ -38,6 +40,8 @@ func TestInsideCLIProxyAPI(t *testing.T) {
 		&codexCredit{id: "next-month", expires: now.Add(30 * 24 * time.Hour)},
 	)
 	h.claude = fakeClaude{expires: now.Add(100 * time.Second), resetsLeft: 1}
+	h.antigravity = fakeAntigravity{expires: now.Add(100 * time.Second), usedPercent: 90}
+	h.glm = fakeGLM{host: "api.z.ai", week: now.Add(100 * time.Second)}
 	globalProxy, globalHosts := standIn(t, h)
 	accountProxy, accountHosts := standIn(t, h)
 	later := now.Add(240 * time.Hour).Format(time.RFC3339)
@@ -45,23 +49,27 @@ func TestInsideCLIProxyAPI(t *testing.T) {
 		"email": "codex@example.com", "expired": later, "last_refresh": now.Format(time.RFC3339)})
 	cpa.write("auths/claude-test.json", map[string]any{"type": "claude", "access_token": token, "proxy_url": accountProxy,
 		"email": "claude@example.com", "expired": later, "last_refresh": now.Format(time.RFC3339)})
-	cpa.start(globalProxy)
+	cpa.write("auths/antigravity-test.json", map[string]any{"type": "antigravity", "access_token": token, "project_id": "project-1",
+		"email": "antigravity@example.com", "expired": later, "last_refresh": now.Format(time.RFC3339)})
+	cpa.start(globalProxy, map[string]any{"enabled": true, "glm_api_keys": []string{glmKey}})
 
 	cpa.waitFor("the expiring Codex reset to be used", h, func() bool { return !h.codex.used("soon").IsZero() })
 	cpa.waitFor("the expiring Claude reset to be used", h, func() bool { return len(h.claude.usedAt) == 1 })
+	cpa.waitFor("the expiring Antigravity reset to be used", h, func() bool { return len(h.antigravity.usedAt) == 1 })
+	cpa.waitFor("the expiring GLM card to be used", h, func() bool { return len(h.glm.used) == 1 })
 	h.with(func() {
 		if !h.codex.used("tomorrow").IsZero() || !h.codex.used("next-month").IsZero() {
 			t.Fatal("used a reset that was not about to expire")
 		}
 		h.codex.usedPercent = 25
 	})
-	if hosts := globalHosts(); hosts != "codex.test" {
-		t.Errorf("the global proxy carried requests for %q, want only codex.test", hosts)
+	if hosts := globalHosts(); hosts != "api.z.ai chatgpt.com daily-cloudcode-pa.googleapis.com" {
+		t.Errorf("the global proxy carried requests for %q, want everything but Claude", hosts)
 	}
-	if hosts := accountHosts(); hosts != "claude.test" {
-		t.Errorf("the Claude account's own proxy carried requests for %q, want only claude.test", hosts)
+	if hosts := accountHosts(); hosts != "api.anthropic.com" {
+		t.Errorf("the Claude account's own proxy carried requests for %q, want only Claude", hosts)
 	}
-	if plugin := cpa.plugin(); !plugin.Registered || !plugin.Enabled || plugin.Metadata.Version != "9.9.9" || len(plugin.Fields) != 1 {
+	if plugin := cpa.plugin(); !plugin.Registered || !plugin.Enabled || plugin.Metadata.Version != "9.9.9" || len(plugin.Fields) != 4 {
 		t.Errorf("plugin listing = %+v", plugin)
 	}
 
@@ -71,7 +79,7 @@ func TestInsideCLIProxyAPI(t *testing.T) {
 
 	cpa.manage("PATCH", "/reset-saver/config", map[string]any{"minutes_before_expiry": 0})
 	cpa.waitFor("the unusable setting to be reported", nil, func() bool {
-		return strings.Contains(cpa.log.String(), "reset-saver: using the default of 2 minutes: minutes_before_expiry must be 1 to 2880")
+		return strings.Contains(cpa.log.String(), "reset-saver: using the default instead: minutes_before_expiry must be 1 to 2880")
 	})
 
 	// Switching the plugin off and on again reads the accounts afresh.
@@ -86,8 +94,8 @@ func TestInsideCLIProxyAPI(t *testing.T) {
 			t.Error("used next month's reset")
 		}
 	})
-	if log := cpa.log.String(); strings.Contains(log, token) || !strings.Contains(log, "used a banked reset that was about to expire") {
-		t.Error("the proxy log must report the reset and never the token")
+	if log := cpa.log.String(); strings.Contains(log, token) || strings.Contains(log, glmKey) || !strings.Contains(log, "used a banked reset that was about to expire") {
+		t.Error("the proxy log must report the reset and never a token or key")
 	}
 }
 
@@ -105,7 +113,7 @@ func TestReleaseBuildLoads(t *testing.T) {
 	if err := os.WriteFile(cpa.library(), content, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cpa.start("")
+	cpa.start("", map[string]any{"enabled": true})
 	cpa.waitFor("the plugin to register", nil, func() bool { return cpa.plugin().Registered })
 	if version := cpa.plugin().Metadata.Version; version != os.Getenv("CPA_PLUGIN_VERSION") {
 		t.Errorf("version = %q, want %q", version, os.Getenv("CPA_PLUGIN_VERSION"))
@@ -154,14 +162,14 @@ func (c *cpaProcess) write(name string, content any) {
 	}
 }
 
-func (c *cpaProcess) start(globalProxy string) {
+func (c *cpaProcess) start(globalProxy string, plugin map[string]any) {
 	c.write("config.yaml", map[string]any{ // JSON is valid YAML
 		"server":     map[string]any{"host": "127.0.0.1", "port": c.port},
 		"management": map[string]any{"disable-control-panel": true},
 		"requests":   map[string]any{"proxy-url": globalProxy},
 		"oauth":      map[string]any{"auth-dir": filepath.Join(c.dir, "auths")},
 		"plugins": map[string]any{"enabled": true, "dir": filepath.Join(c.dir, "plugins"),
-			"configs": map[string]any{"reset-saver": map[string]any{"enabled": true}}},
+			"configs": map[string]any{"reset-saver": plugin}},
 	})
 	process := exec.Command(os.Getenv("CPA_BIN"), "-config", filepath.Join(c.dir, "config.yaml"), "-local-model")
 	process.Dir = c.dir
@@ -248,21 +256,21 @@ func (c *cpaProcess) manage(method, path string, body any) []byte {
 	return text
 }
 
-// standIn is an HTTP proxy that answers as the providers and refuses everything else.
-// The returned function lists the provider hosts it was asked for.
+// standIn is an HTTP proxy that answers as the providers and refuses everything else. The
+// plugin under test speaks plain HTTP, so CLIProxyAPI's own HTTPS traffic is never answered.
+// The returned function lists the providers it was asked for.
 func standIn(t *testing.T, h *fakeHost) (string, func() string) {
 	hosts := map[string]bool{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Host, ".test") {
+		if r.URL.Scheme != "http" {
 			http.Error(w, "no network in this test", http.StatusForbidden)
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
-		url := strings.NewReplacer("http://codex.test", "https://chatgpt.com", "http://claude.test", "https://api.anthropic.com").Replace(r.URL.String())
 		h.with(func() {
 			h.requests++
 			hosts[r.URL.Host] = true
-			status, reply, err := h.provider(r.Method, url, r.Header, body, time.Now())
+			status, reply, err := h.provider(r.Method, strings.Replace(r.URL.String(), "http://", "https://", 1), r.Header, body, time.Now())
 			if err != nil {
 				status = http.StatusBadGateway
 			}
@@ -271,14 +279,9 @@ func standIn(t *testing.T, h *fakeHost) (string, func() string) {
 		})
 	}))
 	t.Cleanup(server.Close)
-	return server.URL, func() string {
-		var names []string
-		h.with(func() {
-			for name := range hosts {
-				names = append(names, name)
-			}
-		})
-		return strings.Join(names, ",")
+	return server.URL, func() (names string) {
+		h.with(func() { names = strings.Join(slices.Sorted(maps.Keys(hosts)), " ") })
+		return names
 	}
 }
 

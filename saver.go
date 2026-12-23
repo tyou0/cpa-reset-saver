@@ -4,16 +4,17 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	sweepEvery = 10 * time.Second
+	sweepEvery = 5 * time.Second
 	pollEvery  = time.Hour // resets last for days, and Anthropic throttles frequent usage reads
 	retryEvery = 10 * time.Minute
-	minRetry   = 15 * time.Second
 
 	maxChecks = 8 // accounts read at the same time
 )
@@ -23,7 +24,7 @@ type saver struct {
 	host func(method string, request, result any) error // a CLIProxyAPI callback: JSON in, JSON out
 
 	mu     sync.Mutex
-	lead   time.Duration
+	choice settings
 	cancel context.CancelFunc // nil while stopped
 }
 
@@ -35,9 +36,11 @@ type reset struct {
 
 type account struct {
 	provider provider
-	index    string
 	label    string            // how the log refers to it
+	index    string            // where CLIProxyAPI keeps its credential, or empty
+	own      credential        // used when it is not one of CLIProxyAPI's accounts
 	resets   []reset           // the last list the provider returned, soonest expiry first
+	tries    map[string]int    // how often each reset had its turn, by reset ID
 	claims   map[string]string // request IDs of claims that got no clear answer, by reset ID
 	skew     time.Duration     // how far the provider's clock is ahead of ours
 	next     time.Time         // when to look at the account again
@@ -50,20 +53,20 @@ func (a *account) left(r reset) time.Duration {
 	return r.expires.Sub(wallClock().Add(a.skew))
 }
 
-// start begins watching, using each reset once less than lead remains. CLIProxyAPI calls it
-// again whenever any setting changes, so an unchanged lead leaves the running loop alone.
-func (s *saver) start(lead time.Duration) {
+// start begins watching. CLIProxyAPI calls it again whenever anything in its configuration
+// changes, so unchanged settings leave the running loop alone.
+func (s *saver) start(choice settings) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cancel != nil {
-		if s.lead == lead {
+		if reflect.DeepEqual(s.choice, choice) {
 			return
 		}
 		s.cancel()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s.lead, s.cancel = lead, cancel
-	go s.run(ctx, lead)
+	s.choice, s.cancel = choice, cancel
+	go s.run(ctx, choice)
 }
 
 func (s *saver) stop() {
@@ -75,14 +78,14 @@ func (s *saver) stop() {
 	}
 }
 
-func (s *saver) run(ctx context.Context, lead time.Duration) {
+func (s *saver) run(ctx context.Context, choice settings) {
 	accounts := map[string]*account{}
 	lastProblem := ""
 	ticker := time.NewTicker(sweepEvery)
 	defer ticker.Stop()
 	for {
 		problem := ""
-		if err := s.sweep(ctx, accounts, lead); err != nil {
+		if err := s.sweep(ctx, accounts, choice); err != nil {
 			problem = "could not list accounts: " + err.Error()
 		}
 		if problem != "" && problem != lastProblem {
@@ -99,7 +102,41 @@ func (s *saver) run(ctx context.Context, lead time.Duration) {
 
 // sweep checks every account that is due, several at a time so that a slow one does not hold
 // up the rest.
-func (s *saver) sweep(ctx context.Context, accounts map[string]*account, lead time.Duration) error {
+func (s *saver) sweep(ctx context.Context, known map[string]*account, choice settings) error {
+	accounts, err := s.signedIn()
+	for i, key := range choice.GLMKeys {
+		accounts = append(accounts, account{provider: glm, label: fmt.Sprint("glm key ", i+1), own: credential{AccessToken: key, Host: choice.GLMHost}})
+	}
+	var checks sync.WaitGroup
+	slots := make(chan struct{}, maxChecks)
+	for _, found := range accounts {
+		a := known[found.label]
+		if a == nil {
+			a = &found
+			a.tries, a.claims = map[string]int{}, map[string]string{}
+			known[a.label] = a
+		}
+		if wallClock().Before(a.next) {
+			continue
+		}
+		checks.Go(func() {
+			slots <- struct{}{}
+			defer func() {
+				<-slots
+				if bug := recover(); bug != nil { // otherwise it would end the whole proxy process
+					a.next = wallClock().Add(retryEvery)
+					s.logAccount(a, "error", fmt.Sprint("internal error: ", bug))
+				}
+			}()
+			s.check(ctx, a, choice)
+		})
+	}
+	checks.Wait()
+	return err
+}
+
+// signedIn lists the enabled subscription accounts in CLIProxyAPI.
+func (s *saver) signedIn() ([]account, error) {
 	var list struct {
 		Files []struct {
 			AuthIndex string `json:"auth_index"`
@@ -108,62 +145,39 @@ func (s *saver) sweep(ctx context.Context, accounts map[string]*account, lead ti
 			Disabled  bool   `json:"disabled"`
 		} `json:"files"`
 	}
-	if err := s.host("host.auth.list", struct{}{}, &list); err != nil {
-		return err
-	}
-	var checks sync.WaitGroup
-	slots := make(chan struct{}, maxChecks)
+	err := s.host("host.auth.list", struct{}{}, &list)
+	var accounts []account
 	for _, file := range list.Files {
-		p, supported := providers[file.Provider]
-		if !supported || file.AuthIndex == "" || file.Path == "" || file.Disabled {
-			continue
-		}
-		a := accounts[file.AuthIndex]
-		if a == nil {
-			a = &account{
-				provider: p,
-				index:    file.AuthIndex,
-				label:    file.Provider + " account " + file.AuthIndex,
-				claims:   map[string]string{},
-			}
-			accounts[file.AuthIndex] = a
-		}
-		if !wallClock().Before(a.next) {
-			checks.Go(func() {
-				slots <- struct{}{}
-				defer func() {
-					<-slots
-					if bug := recover(); bug != nil { // otherwise it would end the whole proxy process
-						a.next = wallClock().Add(retryEvery)
-						s.logAccount(a, "error", fmt.Sprint("internal error: ", bug))
-					}
-				}()
-				s.check(ctx, a, lead)
-			})
+		if p, supported := providers[file.Provider]; supported && file.AuthIndex != "" && file.Path != "" && !file.Disabled {
+			accounts = append(accounts, account{provider: p, label: file.Provider + " account " + file.AuthIndex, index: file.AuthIndex})
 		}
 	}
-	checks.Wait()
-	return nil
+	return accounts, err
 }
 
 // check reads an account's banked resets, uses one that is about to expire and
 // decides when to look again.
-func (s *saver) check(ctx context.Context, a *account, lead time.Duration) {
-	send := func(method, url string, body, result any) error { return s.fetch(ctx, a, method, url, body, result) }
+func (s *saver) check(ctx context.Context, a *account, choice settings) {
 	wait := pollEvery
-
+	var resets []reset
+	c, err := s.credential(a)
+	send := func(method, address string, body, result any) error {
+		return s.fetch(ctx, a, c, method, address, body, result)
+	}
+	if err == nil {
+		resets, err = a.provider.list(c, send)
+	}
 	level, status := "info", "no banked resets"
-	resets, err := a.provider.list(send)
 	if err != nil {
 		// Keep the previous list. A claim names one exact reset, so acting on an old list is safe.
 		wait = retryEvery
 		level, status = "warn", "could not read banked resets: "+err.Error()
 	} else {
-		slices.SortFunc(resets, func(x, y reset) int { return x.expires.Compare(y.expires) })
+		slices.SortStableFunc(resets, func(x, y reset) int { return x.expires.Compare(y.expires) })
 		a.resets = resets
 		if len(resets) > 0 {
 			status = fmt.Sprintf("next banked reset expires %s, to be used %d min before",
-				resets[0].expires.Local().Format("2006-01-02 15:04 MST"), int(lead.Minutes()))
+				resets[0].expires.Local().Format("2006-01-02 15:04 MST"), choice.Minutes)
 		}
 	}
 	if status != a.status {
@@ -173,16 +187,17 @@ func (s *saver) check(ctx context.Context, a *account, lead time.Duration) {
 
 	used := ""
 	for _, r := range a.resets {
-		if left := a.left(r); left > 0 && left <= lead && ctx.Err() == nil && s.claim(a, r, send) {
-			used = r.id
-			break // the limits are clear now, so another reset would be wasted
+		if left := a.left(r); left <= 0 || left > choice.due(a.tries[r.id]) || ctx.Err() != nil {
+			continue
+		}
+		a.tries[r.id]++
+		if used == "" && s.claim(a, r, fmt.Sprintf("try %d of %d", a.tries[r.id], choice.Retries+1), c, send) {
+			used = r.id // others that are due wait for their next turn: the limits are clear now
 		}
 	}
 	for _, r := range a.resets {
-		if left := a.left(r); left > lead {
-			wait = min(wait, left-lead)
-		} else if left > 0 {
-			wait = min(wait, max(left/2, minRetry))
+		if left := a.left(r); left > 0 {
+			wait = min(wait, left-choice.due(a.tries[r.id]))
 		}
 	}
 	a.resets = slices.DeleteFunc(a.resets, func(r reset) bool { return r.id == used })
@@ -190,21 +205,28 @@ func (s *saver) check(ctx context.Context, a *account, lead time.Duration) {
 }
 
 // claim asks the provider to apply one reset and reports whether that reset is now used.
-func (s *saver) claim(a *account, r reset, send fetch) bool {
+func (s *saver) claim(a *account, r reset, try string, c credential, send fetch) bool {
 	if a.claims[r.id] == "" {
 		a.claims[r.id] = newUUID()
 	}
-	answer, err := a.provider.redeem(send, r.id, a.claims[r.id])
-	if err != nil {
+	answer, err := a.provider.redeem(c, send, r.id, a.claims[r.id])
+	if refused(err) {
+		answer, err = err.Error(), nil
+	}
+	switch {
+	case err != nil:
 		// The reset may have been applied anyway, so a retry repeats the same request ID.
-		s.logAccount(a, "warn", "no clear answer when using a reset: "+err.Error())
-	} else {
+		s.logAccount(a, "warn", try+": no clear answer when using a reset: "+err.Error())
+	case slices.Contains([]string{"reset", "already_redeemed", "already_used"}, answer):
 		delete(a.claims, r.id)
-		if !slices.Contains([]string{"reset", "already_redeemed", "already_used"}, answer) {
-			s.logAccount(a, "warn", fmt.Sprintf("the provider did not apply the reset: %q", answer))
-			return false
-		}
 		s.logAccount(a, "info", "used a banked reset that was about to expire")
+	default:
+		delete(a.claims, r.id)
+		s.logAccount(a, "warn", try+": the provider did not apply the reset: "+answer)
+		return false
+	}
+	if a.index == "" {
+		return err == nil
 	}
 	// Routing would otherwise skip the account until its old limit runs out.
 	if err := s.host("host.routing.reset_cooldown", map[string]string{"auth_index": a.index}, nil); err != nil {
@@ -218,7 +240,8 @@ func (s *saver) logAccount(a *account, level, message string) {
 }
 
 func (s *saver) log(level, message string) {
-	_ = s.host("host.log", map[string]string{"level": level, "message": "reset-saver: " + message}, nil)
+	line := strings.Join(strings.Fields(message), " ") // provider text must not start new log lines
+	_ = s.host("host.log", map[string]string{"level": level, "message": "reset-saver: " + line}, nil)
 }
 
 // wallClock drops Go's monotonic reading, which stands still while a laptop sleeps.

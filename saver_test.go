@@ -9,14 +9,20 @@ import (
 	"time"
 )
 
-const lead = 2 * time.Minute
-
 // watch runs the plugin's background loop on a fake clock until the test ends.
-func watch(t *testing.T, h *fakeHost) *saver {
+func watch(t *testing.T, h *fakeHost) *saver { return watchWith(t, h, defaults) }
+
+func watchWith(t *testing.T, h *fakeHost, choice settings) *saver {
 	s := &saver{host: h.call}
-	s.start(lead)
+	s.start(choice)
 	t.Cleanup(s.stop)
 	return s
+}
+
+func with(minutes, retries int) settings {
+	choice := defaults
+	choice.Minutes, choice.Retries = minutes, retries
+	return choice
 }
 
 // at moves the fake clock to start+offset and lets the plugin settle.
@@ -67,6 +73,167 @@ func TestClaudeResetIsUsedInsideTheLeadTimeAndNotBefore(t *testing.T) {
 		h.with(func() {
 			if len(h.claude.usedAt) != 1 {
 				t.Fatalf("resets used = %d, want 1", len(h.claude.usedAt))
+			}
+		})
+	})
+}
+
+func TestAntigravityResetIsUsedInsideTheLeadTimeAndNotBefore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		expiry := time.Now().Add(5*time.Hour + 3*time.Minute)
+		h := newHost()
+		h.antigravity = fakeAntigravity{expires: expiry, usedPercent: 90}
+		watch(t, h)
+		at(expiry, -2*time.Minute-time.Second)
+		h.with(func() {
+			if len(h.antigravity.usedAt) != 0 {
+				t.Fatalf("used %v before expiry, want no earlier than 2 minutes", expiry.Sub(h.antigravity.usedAt[0]))
+			}
+		})
+		at(expiry, 0)
+		h.with(func() {
+			if len(h.antigravity.usedAt) != 1 || len(h.cooldowns) != 1 || h.cooldowns[0] != "acct-3" {
+				t.Fatalf("resets used = %d, cooldowns cleared = %v, want 1 and acct-3", len(h.antigravity.usedAt), h.cooldowns)
+			}
+			// The simulator also lists a reset without an expiry, which is never about to expire.
+			if want := "antigravity account acct-3: next banked reset expires " + expiry.Local().Format("2006-01-02 15:04"); !strings.Contains(strings.Join(h.log, "\n"), want) {
+				t.Errorf("log = %q, want %q", h.log, want)
+			}
+		})
+	})
+}
+
+// Google only accepts a claim once most of the quota is used, and can refuse inside an HTTP 200 reply.
+func TestDeclinedAntigravityResetIsTriedAgain(t *testing.T) {
+	for name, inBand := range map[string]bool{"HTTP 400": false, "HTTP 200": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				h := newHost()
+				h.antigravity = fakeAntigravity{expires: start.Add(2 * time.Minute), usedPercent: 50, inBand: inBand}
+				watch(t, h)
+				at(start, 40*time.Second)
+				h.with(func() {
+					if log := strings.Join(h.log, "\n"); !strings.Contains(log, "try 1 of 4: the provider did not apply the reset") || !strings.Contains(log, "Usage is below the threshold") {
+						t.Errorf("log = %s, want the reason", log)
+					}
+					h.antigravity.usedPercent = 85
+				})
+				at(start, 2*time.Minute)
+				h.with(func() {
+					if len(h.antigravity.usedAt) != 1 {
+						t.Fatalf("resets used = %d, want 1", len(h.antigravity.usedAt))
+					}
+				})
+			})
+		})
+	}
+}
+
+func withGLM(host string) settings {
+	choice := defaults
+	choice.GLMKeys, choice.GLMHost = []string{glmKey}, host
+	return choice
+}
+
+func TestGLMResetCardsAreUsedInsideTheLeadTimeAndNotBefore(t *testing.T) {
+	for _, host := range []string{"api.z.ai", "open.bigmodel.cn"} {
+		t.Run(host, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				expiry := time.Now().Add(5*time.Hour + 3*time.Minute)
+				h := newHost()
+				h.glm = fakeGLM{host: host, session: expiry, week: expiry.Add(24 * time.Hour)}
+				watchWith(t, h, withGLM(host))
+				at(expiry, -2*time.Minute-time.Second)
+				h.with(func() {
+					if len(h.glm.used) != 0 {
+						t.Fatal("used a card more than 2 minutes before it expires")
+					}
+				})
+				at(expiry, 0)
+				h.with(func() {
+					if fmt.Sprint(h.glm.used) != "[FIVE_HOUR]" {
+						t.Fatalf("cards used = %v, want the 5-hour card only", h.glm.used)
+					}
+				})
+				at(expiry, 24*time.Hour)
+				h.with(func() {
+					if fmt.Sprint(h.glm.used) != "[FIVE_HOUR WEEK]" {
+						t.Fatalf("cards used = %v, want the weekly card too", h.glm.used)
+					}
+					if len(h.cooldowns) != 0 {
+						t.Errorf("cooldowns cleared = %v, but CLIProxyAPI has no account for this key", h.cooldowns)
+					}
+				})
+			})
+		})
+	}
+}
+
+// Z.ai may accept a card when there is nothing left to refill, so the second one has to wait.
+func TestCardsExpiringTogetherAreNotUsedBackToBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		expiry := start.Add(time.Hour)
+		h := newHost()
+		h.glm = fakeGLM{host: "api.z.ai", session: expiry, week: expiry}
+		watchWith(t, h, withGLM("api.z.ai"))
+		at(expiry, 0)
+		h.with(func() {
+			if len(h.glm.usedAt) != 2 {
+				t.Fatalf("cards used = %v, want both", h.glm.used)
+			}
+			if gap := h.glm.usedAt[1].Sub(h.glm.usedAt[0]); gap < 25*time.Second {
+				t.Fatalf("used the second card %v after the first, want it to wait for the next turn", gap)
+			}
+		})
+	})
+}
+
+// Z.ai answers HTTP 200 even when it did not apply the card.
+func TestUnsuccessfulGLMReplyIsNotTakenForAReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		h := newHost()
+		h.glm = fakeGLM{host: "api.z.ai", week: start.Add(2 * time.Minute), busy: 2}
+		watchWith(t, h, withGLM("api.z.ai"))
+		at(start, 2*time.Minute)
+		h.with(func() {
+			if fmt.Sprint(h.glm.used) != "[WEEK]" {
+				t.Fatalf("cards used = %v, want the weekly card on the third try", h.glm.used)
+			}
+			if log := strings.Join(h.log, "\n"); !strings.Contains(log, "glm key 1: try 2 of 4: the provider did not apply the reset: please try again later") {
+				t.Errorf("log = %s, want both refusals with the reason", log)
+			}
+		})
+	})
+}
+
+func TestTruncatedGLMListIsNotTakenForNoCards(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHost()
+		h.glm = fakeGLM{host: "api.z.ai", broken: true}
+		watchWith(t, h, withGLM("api.z.ai"))
+		synctest.Wait()
+		h.with(func() {
+			if log := strings.Join(h.log, "\n"); !strings.Contains(log, "glm key 1: could not read banked resets") {
+				t.Fatalf("log = %s, want the unreadable reply reported", log)
+			}
+		})
+	})
+}
+
+func TestGLMCardsDoNotDependOnTheAccountList(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		h := newHost()
+		h.files = nil // CLIProxyAPI cannot list its accounts
+		h.glm = fakeGLM{host: "api.z.ai", week: start.Add(2 * time.Minute)}
+		watchWith(t, h, withGLM("api.z.ai"))
+		at(start, 2*time.Minute)
+		h.with(func() {
+			if len(h.glm.used) != 1 {
+				t.Fatal("the card expired unused")
 			}
 		})
 	})
@@ -141,6 +308,101 @@ func TestDeclinedCodexResetIsTriedAgain(t *testing.T) {
 			}
 			if ids[0] == ids[len(ids)-1] {
 				t.Fatal("a new attempt after a clear refusal reused the old request ID")
+			}
+		})
+	})
+}
+
+// HTTP 403 is an answer: nothing was spent, so routing has nothing to learn and the next try is new.
+func TestRefusedRequestIsAClearAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		h := codexHost(&codexCredit{id: "soon", expires: start.Add(2 * time.Minute)})
+		h.codex.forbidden = 1
+		watch(t, h)
+		at(start, 10*time.Second)
+		h.with(func() {
+			if len(h.cooldowns) != 0 {
+				t.Error("cleared the cooldown although nothing was reset")
+			}
+			if log := strings.Join(h.log, "\n"); !strings.Contains(log, "try 1 of 4: the provider did not apply the reset: HTTP 403: Not now") {
+				t.Errorf("log = %s, want the refusal and the try", log)
+			}
+		})
+		at(start, 2*time.Minute)
+		h.with(func() {
+			if ids := h.codex.requestIDs; len(ids) != 2 || ids[0] == ids[1] || h.codex.used("soon").IsZero() {
+				t.Fatalf("request IDs = %q, used = %v, want a second try with a new ID that works", ids, h.codex.used("soon"))
+			}
+		})
+	})
+}
+
+// One attempt plus the configured retries, spread evenly so that all of them fit before expiry.
+func TestRetriesAreSpreadOverTheLeadTime(t *testing.T) {
+	for name, test := range map[string]struct {
+		choice settings
+		want   []time.Duration // before expiry
+	}{
+		"default":    {defaults, []time.Duration{120 * time.Second, 90 * time.Second, 60 * time.Second, 30 * time.Second}},
+		"no retries": {with(2, 0), []time.Duration{120 * time.Second}},
+		"one hour":   {with(60, 1), []time.Duration{time.Hour, 30 * time.Minute}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				expiry := start.Add(5 * time.Hour)
+				h := codexHost(&codexCredit{id: "soon", expires: expiry})
+				h.codex.usedPercent = 0 // OpenAI declines every attempt
+				watchWith(t, h, test.choice)
+				at(expiry, time.Hour)
+				h.with(func() {
+					if len(h.codex.triedAt) != len(test.want) {
+						t.Fatalf("attempts = %d, want %d", len(h.codex.triedAt), len(test.want))
+					}
+					for i, tried := range h.codex.triedAt {
+						if left := expiry.Sub(tried); left > test.want[i] || left < test.want[i]-10*time.Second {
+							t.Errorf("attempt %d was %v before expiry, want %v", i+1, left, test.want[i])
+						}
+					}
+				})
+			})
+		})
+	}
+}
+
+func TestEveryRetryFitsEvenInTheTightestSetting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		expiry := start.Add(time.Hour)
+		h := codexHost(&codexCredit{id: "soon", expires: expiry})
+		h.codex.usedPercent = 0
+		watchWith(t, h, with(1, maxRetries))
+		at(expiry, 0)
+		h.with(func() {
+			if n := len(h.codex.triedAt); n != maxRetries+1 {
+				t.Fatalf("attempts = %d, want %d", n, maxRetries+1)
+			}
+		})
+	})
+}
+
+// Using two resets back to back would waste the second, because the limits are already clear.
+func TestResetsExpiringTogetherAreSpreadOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		expiry := start.Add(5 * time.Hour)
+		h := codexHost(&codexCredit{id: "a", expires: expiry}, &codexCredit{id: "b", expires: expiry}, &codexCredit{id: "c", expires: expiry})
+		watchWith(t, h, with(60, 3))
+		for offset := time.Minute; offset <= 5*time.Hour; offset += time.Minute {
+			at(start, offset)
+			h.with(func() { h.codex.usedPercent++ })
+		}
+		h.with(func() {
+			for id, want := range map[string]time.Duration{"a": time.Hour, "b": 45 * time.Minute, "c": 30 * time.Minute} {
+				if left := expiry.Sub(h.codex.used(id)); left > want || left < want-2*time.Minute {
+					t.Errorf("reset %s was used %v before expiry, want %v", id, left, want)
+				}
 			}
 		})
 	})
@@ -308,10 +570,10 @@ func TestQuietAccountsAreReadHourlyAndLoggedOnce(t *testing.T) {
 		watch(t, h)
 		at(start, 24*time.Hour-time.Minute)
 		h.with(func() {
-			if h.requests != 48 {
-				t.Errorf("requests in a day = %d, want 24 for each of 2 accounts", h.requests)
+			if h.requests != 72 {
+				t.Errorf("requests in a day = %d, want 24 for each of 3 accounts", h.requests)
 			}
-			if len(h.log) != 2 {
+			if len(h.log) != 3 {
 				t.Errorf("log = %q, want one line per account", h.log)
 			}
 		})
@@ -349,10 +611,11 @@ func TestTokensNeverReachTheLog(t *testing.T) {
 		start := time.Now()
 		h := claudeHost(start.Add(time.Minute))
 		h.codex = fakeCodex{credits: []*codexCredit{{id: "soon", expires: start.Add(time.Minute)}}, usedPercent: 40, loseReplies: 1, listBreaks: true}
-		watch(t, h)
+		h.glm = fakeGLM{host: "api.z.ai", week: start.Add(time.Minute), busy: 1}
+		watchWith(t, h, withGLM("api.z.ai"))
 		at(start, time.Hour)
 		h.with(func() {
-			if log := strings.Join(h.log, "\n"); strings.Contains(log, token) || len(h.log) < 5 {
+			if log := strings.Join(h.log, "\n"); strings.Contains(log, token) || strings.Contains(log, glmKey) || len(h.log) < 8 {
 				t.Fatalf("log = %s, want several lines without the token", log)
 			}
 		})
@@ -370,7 +633,7 @@ func TestSettingsChanges(t *testing.T) {
 
 		var before int
 		h.with(func() { before = h.requests })
-		s.start(lead)
+		s.start(defaults)
 		at(start, 2*time.Minute)
 		h.with(func() {
 			if h.requests != before {
@@ -378,7 +641,7 @@ func TestSettingsChanges(t *testing.T) {
 			}
 		})
 
-		s.start(18 * time.Minute)
+		s.start(with(18, 3))
 		at(start, 3*time.Minute)
 		h.with(func() {
 			if h.codex.used("soon").IsZero() {
@@ -401,7 +664,7 @@ func TestNothingHappensAfterStop(t *testing.T) {
 				t.Fatal("used a reset after the plugin was switched off")
 			}
 		})
-		s.start(lead)
+		s.start(defaults)
 		at(start, time.Hour)
 		h.with(func() {
 			if h.codex.used("soon").IsZero() {
@@ -417,7 +680,7 @@ func TestBugInOneAccountDoesNotStopTheOthers(t *testing.T) {
 		start := time.Now()
 		healthy := providers["codex"]
 		broken := healthy
-		broken.list = func(fetch) ([]reset, error) { panic("bug") }
+		broken.list = func(credential, fetch) ([]reset, error) { panic("bug") }
 		providers["codex"] = broken
 		t.Cleanup(func() { providers["codex"] = healthy })
 

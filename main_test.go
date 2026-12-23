@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -9,27 +10,47 @@ import (
 )
 
 func TestSettings(t *testing.T) {
-	for yaml, want := range map[string]time.Duration{
-		"enabled: true\npriority: 0\n":                                    2 * time.Minute,
-		"enabled: true\nminutes_before_expiry: 30\n":                      30 * time.Minute,
-		"{enabled: true, minutes_before_expiry: 1}\n":                     time.Minute,
-		"# minutes_before_expiry: 30\nenabled: true\n":                    2 * time.Minute,
-		"store:\n  minutes_before_expiry: 9\nminutes_before_expiry: 2880": 48 * time.Hour,
-		"minutes_before_expiry:\n":                                        2 * time.Minute,
-		"":                                                                2 * time.Minute,
+	for yaml, want := range map[string]settings{
+		"enabled: true\npriority: 0\n":                             defaults,
+		"enabled: true\nminutes_before_expiry: 30\nretries: 0\n":   with(30, 0),
+		"{enabled: true, minutes_before_expiry: 1, retries: 10}\n": with(1, 10),
+		"# minutes_before_expiry: 30\nenabled: true\n":             defaults,
+		"store:\n  retries: 9\nminutes_before_expiry: 2880":        with(2880, 3),
+		"minutes_before_expiry:\nretries:\n":                       defaults,
+		"":                                                         defaults,
 	} {
-		if got, err := parseLead([]byte(yaml)); err != nil || got != want {
-			t.Errorf("%q: lead = %v, error = %v, want %v", yaml, got, err, want)
+		if got, err := parseSettings([]byte(yaml)); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: settings = %+v, error = %v, want %+v", yaml, got, err, want)
 		}
 	}
 }
 
-// A mistyped setting must not leave resets unprotected.
-func TestUnusableSettingFallsBackToTheDefault(t *testing.T) {
-	for _, value := range []string{"0", "-5", "2881", "soon", "[1]"} {
-		got, err := parseLead([]byte("minutes_before_expiry: " + value))
-		if err == nil || got != 2*time.Minute {
-			t.Errorf("%s: lead = %v, error = %v, want an error and 2m", value, got, err)
+func TestGLMSettings(t *testing.T) {
+	got, err := parseSettings([]byte("glm_api_keys:\n  - one\n  - \" two \"\n  - \"\"\nglm_host: open.bigmodel.cn\n"))
+	if err != nil || !reflect.DeepEqual(got.GLMKeys, []string{"one", "two"}) || got.GLMHost != "open.bigmodel.cn" {
+		t.Errorf("settings = %+v, error = %v", got, err)
+	}
+	// Keys go to this address, so only the two real ones are accepted.
+	if got, err := parseSettings([]byte("glm_host: evil.example")); err == nil || got.GLMHost != "api.z.ai" {
+		t.Errorf("settings = %+v, error = %v, want the default host and an error", got, err)
+	}
+	if _, err := parseSettings([]byte("glm_api_keys: " + glmKey)); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Errorf("error = %v, want one that does not quote the key", err)
+	}
+}
+
+// A mistyped setting must not leave resets unprotected, or undo the other settings.
+func TestUnusableSettingFallsBackToItsDefault(t *testing.T) {
+	for yaml, want := range map[string]settings{
+		"minutes_before_expiry: 0\nretries: 5":    with(2, 5),
+		"minutes_before_expiry: 2881\nretries: 5": with(2, 5),
+		"minutes_before_expiry: soon\nretries: 5": with(2, 5),
+		"minutes_before_expiry: 30\nretries: -1":  with(30, 3),
+		"minutes_before_expiry: 30\nretries: 11":  with(30, 3),
+		"minutes_before_expiry: 30\nretries: [1]": with(30, 3),
+	} {
+		if got, err := parseSettings([]byte(yaml)); err == nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: settings = %+v, error = %v, want an error and %+v", yaml, got, err, want)
 		}
 	}
 }
@@ -49,7 +70,7 @@ func TestRegistration(t *testing.T) {
 					Name, Version, Author, GitHubRepository string
 					ConfigFields                            []struct {
 						Name, Type, Description string
-						Default                 int
+						Default                 any
 					}
 				}
 				Capabilities map[string]bool
@@ -64,8 +85,12 @@ func TestRegistration(t *testing.T) {
 		if m.Name == "" || m.Version == "" || m.Author == "" || m.GitHubRepository == "" || len(reply.Result.Capabilities) == 0 {
 			t.Fatalf("incomplete registration: %+v", reply.Result)
 		}
-		if len(m.ConfigFields) != 1 || m.ConfigFields[0].Name != "minutes_before_expiry" || m.ConfigFields[0].Default != 2 {
-			t.Fatalf("settings form = %+v", m.ConfigFields)
+		form := map[string]any{}
+		for _, field := range m.ConfigFields {
+			form[field.Name] = field.Default
+		}
+		if form["minutes_before_expiry"] != 2.0 || form["retries"] != 3.0 || form["glm_host"] != "api.z.ai" || len(form) != 4 {
+			t.Fatalf("settings form = %+v", form)
 		}
 
 		at(start, 21*time.Minute)
@@ -73,8 +98,8 @@ func TestRegistration(t *testing.T) {
 			if h.codex.used("soon").IsZero() {
 				t.Fatal("the configured 40 minutes were not applied")
 			}
-			if want := "codex account acct-1: next banked reset expires "; !strings.Contains(h.log[0]+h.log[1], want) ||
-				!strings.Contains(h.log[0]+h.log[1], ", to be used 40 min before") {
+			if log := strings.Join(h.log, "\n"); !strings.Contains(log, "codex account acct-1: next banked reset expires ") ||
+				!strings.Contains(log, ", to be used 40 min before") {
 				t.Fatalf("log = %q, want the plan for the Codex account", h.log)
 			}
 		})

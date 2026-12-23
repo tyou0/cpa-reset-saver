@@ -3,13 +3,18 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-const token = "secret-token"
+const (
+	token  = "secret-token"
+	glmKey = "secret-glm-key"
+)
 
 // fakeHost stands in for CLIProxyAPI. Requests sent through host.http.do reach the
 // provider simulators below, which follow the providers' own reset rules.
@@ -19,6 +24,8 @@ type fakeHost struct {
 	credentials map[string]map[string]any // by auth index
 	codex       fakeCodex
 	claude      fakeClaude
+	antigravity fakeAntigravity
+	glm         fakeGLM
 
 	clockSkew time.Duration            // how far the providers' clock is ahead of ours
 	outages   int                      // requests that fail before the provider sees them
@@ -114,7 +121,11 @@ func (h *fakeHost) http(raw []byte) (any, error) {
 }
 
 func (h *fakeHost) provider(method, url string, headers http.Header, body []byte, now time.Time) (status int, reply any, err error) {
-	if headers.Get("Authorization") != "Bearer "+token {
+	secret := token
+	if strings.Contains(url, "/customer-package-reset/") {
+		secret = glmKey
+	}
+	if headers.Get("Authorization") != "Bearer "+secret {
 		return 401, nil, nil
 	}
 	switch method + " " + url {
@@ -128,6 +139,14 @@ func (h *fakeHost) provider(method, url string, headers http.Header, body []byte
 		status, reply = 200, map[string]any{"account": map[string]any{"uuid": "person"}, "organization": map[string]any{"uuid": "org-1"}}
 	case "POST https://api.anthropic.com/api/organizations/org-1/reset_rate_limits":
 		status, reply = h.claude.claim(body, now)
+	case "POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary":
+		status, reply = h.antigravity.summary(headers, body)
+	case "POST https://daily-cloudcode-pa.googleapis.com/v1internal:claimBankedQuotaReset":
+		status, reply = h.antigravity.claim(body, now)
+	case "GET https://" + h.glm.host + "/api/biz/customer-package-reset/list?targetType=PERSONAL":
+		status, reply = 200, h.glm.list()
+	case "POST https://" + h.glm.host + "/api/biz/customer-package-reset/use":
+		status, reply = 200, h.glm.use(body, now)
 	default:
 		status = 404
 	}
@@ -139,8 +158,10 @@ type fakeCodex struct {
 	usedPercent int
 	loseReplies int  // redemptions that work but whose answer never arrives
 	listBreaks  bool // the list stops answering once a credit has been redeemed
+	forbidden   int  // redemptions that are turned away with HTTP 403
 	renamed     bool // the reply no longer looks the way it used to
 	requestIDs  []string
+	triedAt     []time.Time
 }
 
 type codexCredit struct {
@@ -185,6 +206,11 @@ func (c *fakeCodex) consume(headers http.Header, body []byte, now time.Time) (in
 		return 422, nil, nil
 	}
 	c.requestIDs = append(c.requestIDs, req.RequestID)
+	c.triedAt = append(c.triedAt, now)
+	if c.forbidden > 0 {
+		c.forbidden--
+		return 403, map[string]any{"error": map[string]any{"message": "Not now"}}, nil
+	}
 	answer := "no_credit"
 	for _, credit := range c.credits {
 		switch {
@@ -259,16 +285,103 @@ func (c *fakeClaude) claim(body []byte, now time.Time) (int, any) {
 	return 200, map[string]any{"result": "reset", "resets_left": c.resetsLeft}
 }
 
-// newHost has one Codex account (acct-1) and one Claude account (acct-2) with nothing banked.
+// fakeAntigravity only lets a reset be claimed once 80% of the quota is used.
+type fakeAntigravity struct {
+	expires     time.Time // of the one banked reset, or zero for none
+	usedPercent int
+	inBand      bool // report refusals inside an HTTP 200 reply, as Google sometimes does
+	usedAt      []time.Time
+}
+
+func (g *fakeAntigravity) summary(headers http.Header, body []byte) (int, any) {
+	var req map[string]string
+	if json.Unmarshal(body, &req) != nil || req["project"] != "project-1" || !strings.HasPrefix(headers.Get("User-Agent"), "antigravity/hub/") {
+		return 400, nil
+	}
+	reply := map[string]any{"groups": []any{map[string]any{"displayName": "Gemini models"}}}
+	if !g.expires.IsZero() && len(g.usedAt) == 0 {
+		reply["bankedResets"] = []any{
+			map[string]any{"resetId": "without-expiry", "claimable": true},
+			map[string]any{"resetId": "gemini-reset", "displayLabel": "Gemini quota reset", "remainingCount": 1,
+				"expireTime": g.expires.UTC().Format(time.RFC3339Nano), "claimable": g.usedPercent >= 80},
+		}
+	}
+	return 200, reply
+}
+
+func (g *fakeAntigravity) claim(body []byte, now time.Time) (int, any) {
+	var req map[string]string
+	if json.Unmarshal(body, &req) != nil || req["project"] != "project-1" || req["resetId"] != "gemini-reset" || req["requestId"] == "" {
+		return 400, nil
+	}
+	if g.usedPercent < 80 || len(g.usedAt) > 0 || !now.Before(g.expires) {
+		refusal := map[string]any{"error": map[string]any{"code": 400, "status": "FAILED_PRECONDITION", "message": "Usage is below\nthe threshold"}}
+		if g.inBand {
+			return 200, refusal
+		}
+		return 400, refusal
+	}
+	g.usedAt, g.usedPercent = append(g.usedAt, now), 0
+	return 200, map[string]any{"quotaSummary": map[string]any{"groups": []any{}}}
+}
+
+// fakeGLM reports every outcome inside an HTTP 200 reply, and times without a timezone.
+type fakeGLM struct {
+	host    string
+	week    time.Time // expiry of each kind of card, or zero for none
+	session time.Time
+	busy    int // uses that are turned away
+	broken  bool
+	used    []string
+	usedAt  []time.Time
+}
+
+func (g *fakeGLM) list() any {
+	if g.broken {
+		return map[string]any{"code": 200, "success": true, "data": map[string]any{}}
+	}
+	card := func(kind string, id int, expires time.Time) []any {
+		cards := []any{map[string]any{"recordId": 7, "available": false, "expireTime": "2000-01-01 08:01:00"}}
+		if !expires.IsZero() {
+			beijing := expires.UTC().Add(8 * time.Hour).Format("2006-01-02 15:04:05")
+			cards = append(cards, map[string]any{"recordId": id, "available": !slices.Contains(g.used, kind), "expireTime": beijing})
+		}
+		return cards
+	}
+	return map[string]any{"code": 200, "success": true, "data": map[string]any{
+		"fiveHourResets": card("FIVE_HOUR", 11, g.session), "weekResets": card("WEEK", 22, g.week)}}
+}
+
+func (g *fakeGLM) use(body []byte, now time.Time) any {
+	var req struct {
+		TargetType, ResetType, RequestID string
+		RecordID                         int
+	}
+	expiry := map[string]time.Time{"FIVE_HOUR 11": g.session, "WEEK 22": g.week}
+	if json.Unmarshal(body, &req) != nil || req.TargetType != "PERSONAL" || req.RequestID == "" ||
+		!now.Before(expiry[fmt.Sprint(req.ResetType, " ", req.RecordID)]) {
+		return map[string]any{"code": 400, "success": false, "msg": "invalid card"}
+	}
+	if g.busy > 0 {
+		g.busy--
+		return map[string]any{"code": 500, "success": false, "msg": "please try again later"}
+	}
+	g.used, g.usedAt = append(g.used, req.ResetType), append(g.usedAt, now)
+	return map[string]any{"code": 200, "success": true}
+}
+
+// newHost has one account per provider, acct-1 to acct-3, with nothing banked.
 func newHost() *fakeHost {
 	return &fakeHost{
 		files: []map[string]any{
 			{"auth_index": "acct-1", "provider": "codex", "path": "/auths/codex.json"},
 			{"auth_index": "acct-2", "provider": "claude", "path": "/auths/claude.json"},
+			{"auth_index": "acct-3", "provider": "antigravity", "path": "/auths/antigravity.json"},
 		},
 		credentials: map[string]map[string]any{
 			"acct-1": {"access_token": token, "account_id": "workspace-1"},
 			"acct-2": {"access_token": token},
+			"acct-3": {"access_token": token, "project_id": "project-1"},
 		},
 		codex: fakeCodex{usedPercent: 40},
 	}

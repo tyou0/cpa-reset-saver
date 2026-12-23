@@ -20,9 +20,11 @@ const requestTimeout = 20 * time.Second
 // credential is the part of a CLIProxyAPI credential file the plugin needs.
 type credential struct {
 	AccessToken    string `json:"access_token"`
-	AccountID      string `json:"account_id"`
+	AccountID      string `json:"account_id"` // Codex
+	ProjectID      string `json:"project_id"` // Antigravity
 	ProxyURL       string `json:"proxy_url"`
 	LegacyProxyURL string `json:"proxy-url"`
+	Host           string `json:"-"` // GLM, from the settings
 }
 
 type httpRequest struct {
@@ -38,22 +40,28 @@ type httpResponse struct {
 	Body       []byte
 }
 
-// fetch sends one authenticated request for an account and decodes the JSON reply. It reads
-// the credential every time because CLIProxyAPI refreshes tokens in the background.
-func (s *saver) fetch(ctx context.Context, a *account, method, target string, body, result any) error {
+// credential returns an account's current credential. It asks CLIProxyAPI every time, because
+// tokens are refreshed in the background.
+func (s *saver) credential(a *account) (credential, error) {
+	if a.index == "" {
+		return a.own, nil
+	}
 	var file struct {
 		JSON credential `json:"json"`
 	}
-	if err := s.host("host.auth.get", map[string]string{"auth_index": a.index}, &file); err != nil {
-		return err
-	}
-	if file.JSON.AccessToken == "" {
+	err := s.host("host.auth.get", map[string]string{"auth_index": a.index}, &file)
+	return file.JSON, err
+}
+
+// fetch sends one authenticated request for an account and decodes the JSON reply.
+func (s *saver) fetch(ctx context.Context, a *account, c credential, method, address string, body, result any) error {
+	if c.AccessToken == "" {
 		return errors.New("the credential has no access token")
 	}
-	request := httpRequest{Method: method, URL: target, Headers: http.Header{}}
-	request.Headers.Set("Authorization", "Bearer "+file.JSON.AccessToken)
+	request := httpRequest{Method: method, URL: scheme + address, Headers: http.Header{}}
+	request.Headers.Set("Authorization", "Bearer "+c.AccessToken)
 	request.Headers.Set("Content-Type", "application/json")
-	for name, value := range a.provider.headers(file.JSON) {
+	for name, value := range a.provider.headers(c) {
 		request.Headers.Set(name, value)
 	}
 	if body != nil {
@@ -68,7 +76,7 @@ func (s *saver) fetch(ctx context.Context, a *account, method, target string, bo
 	defer cancel()
 	var response httpResponse
 	var err error
-	if proxy := strings.TrimSpace(cmp.Or(file.JSON.ProxyURL, file.JSON.LegacyProxyURL)); proxy != "" {
+	if proxy := strings.TrimSpace(cmp.Or(c.ProxyURL, c.LegacyProxyURL)); proxy != "" {
 		response, err = sendVia(ctx, proxy, request)
 	} else {
 		response, err = s.send(ctx, request)
@@ -80,9 +88,30 @@ func (s *saver) fetch(ctx context.Context, a *account, method, target string, bo
 		a.skew = date.Sub(wallClock())
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return fmt.Errorf("HTTP %d", response.StatusCode)
+		return statusError(response)
 	}
 	return json.Unmarshal(response.Body, result)
+}
+
+// statusError is a reply with an HTTP status other than success.
+type statusError httpResponse
+
+func (e statusError) Error() string {
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(e.Body, &body) != nil || body.Error.Message == "" {
+		return fmt.Sprintf("HTTP %d", e.StatusCode)
+	}
+	return fmt.Sprintf("HTTP %d: %.200s", e.StatusCode, body.Error.Message)
+}
+
+// refused reports whether the provider turned a request down, so that it certainly had no effect.
+func refused(err error) bool {
+	var status statusError
+	return errors.As(err, &status) && status.StatusCode < 500
 }
 
 // send goes through CLIProxyAPI so that its global proxy setting applies. That callback has
