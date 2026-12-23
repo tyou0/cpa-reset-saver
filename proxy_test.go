@@ -25,7 +25,7 @@ import (
 // and refuse everything else, so nothing leaves the machine.
 func TestInsideCLIProxyAPI(t *testing.T) {
 	cpa := newCPA(t)
-	build := exec.Command("go", "build", "-buildmode=c-shared", "-o", cpa.library(),
+	build := exec.Command("go", "build", "-buildvcs=false", "-buildmode=c-shared", "-o", cpa.library(),
 		"-ldflags", "-X main.version=9.9.9 -X main.codexBase=http://codex.test -X main.claudeBase=http://claude.test", ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
