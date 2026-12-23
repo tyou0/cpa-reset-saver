@@ -82,6 +82,9 @@ func registration() any {
 }
 
 func field(name, kind string, value any, description string, choices ...string) any {
+	if kind != "array" { // the CPAMC panel drops Default, so the help text has to name it
+		description += fmt.Sprintf(" Default %v.", value)
+	}
 	return map[string]any{"Name": name, "Type": kind, "Default": value, "Description": description, "EnumValues": choices}
 }
 

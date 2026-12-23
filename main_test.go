@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -88,6 +89,10 @@ func TestRegistration(t *testing.T) {
 		form := map[string]any{}
 		for _, field := range m.ConfigFields {
 			form[field.Name] = field.Default
+			// The CPAMC panel drops Default, so the help text has to name it.
+			if _, list := field.Default.([]any); !list && !strings.Contains(field.Description, fmt.Sprintf("Default %v.", field.Default)) {
+				t.Errorf("%s: help text %q does not name the default %v", field.Name, field.Description, field.Default)
+			}
 		}
 		if form["minutes_before_expiry"] != 2.0 || form["retries"] != 3.0 || form["glm_host"] != "api.z.ai" || len(form) != 4 {
 			t.Fatalf("settings form = %+v", form)
