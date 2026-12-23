@@ -1,0 +1,111 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CPA_VERSION: 8.1.36
+
+jobs:
+  package:
+    runs-on: macos-15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install ziglang==0.17.1
+      - id: version
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) echo "version=${GITHUB_REF#refs/tags/v}" ;;
+            *) echo "version=0.0.0" ;;
+          esac >> "$GITHUB_OUTPUT"
+      - run: .github/package.sh ${{ steps.version.outputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  # Runs the tests and loads the packaged library into a real CLIProxyAPI on each system.
+  verify:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            container: golang:1.26-bookworm # the base of the official CLIProxyAPI image
+            platform: linux_amd64
+            cpa: linux_amd64.tar.gz
+          - os: macos-15
+            platform: darwin_arm64
+            cpa: darwin_aarch64.tar.gz
+          - os: windows-2025
+            platform: windows_amd64
+            cpa: windows_amd64.zip
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        if: ${{ !matrix.container }}
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - run: go vet ./...
+      - run: go test -race ./...
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Download CLIProxyAPI
+        run: |
+          file="CLIProxyAPI_${CPA_VERSION}_${{ matrix.cpa }}"
+          mkdir cpa && cd cpa
+          for name in "$file" checksums.txt; do
+            curl -fsSLO --retry 3 "https://github.com/router-for-me/CLIProxyAPI/releases/download/v${CPA_VERSION}/$name"
+          done
+          grep " \*\?$file\$" checksums.txt | { sha256sum -c - 2>/dev/null || shasum -a 256 -c -; }
+          case "$file" in *.zip) 7z x -y "$file" > /dev/null ;; *) tar -xzf "$file" ;; esac
+      - name: Test inside CLIProxyAPI
+        run: |
+          mkdir dist/library
+          python3 -m zipfile -e "dist/reset-saver_${VERSION}_${{ matrix.platform }}.zip" dist/library
+          export CPA_BIN="$PWD/cpa/cli-proxy-api" CPA_PLUGIN="$(ls "$PWD"/dist/library/*)" CPA_PLUGIN_VERSION="$VERSION"
+          go test -v -run 'TestInsideCLIProxyAPI|TestReleaseBuildLoads' ./...
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/checksums.txt --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
